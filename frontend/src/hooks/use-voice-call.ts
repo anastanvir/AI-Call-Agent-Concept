@@ -20,11 +20,7 @@ interface VoiceCallState {
   readonly error: string | null
 }
 
-const SAMPLE_RATE = 16000
-const BUFFER_SIZE = 4096
-const SILENCE_THRESHOLD = 0.05
-const SILENCE_DURATION_MS = 1500
-const MIN_SPEECH_CHUNKS = 3
+const RECORD_INTERVAL_MS = 3000 // Record in 3-second chunks
 
 function getWsUrl(): string {
   const protocol = window.location.protocol === "https:" ? "wss" : "ws"
@@ -40,11 +36,8 @@ export function useVoiceCall() {
 
   const wsRef = useRef<WebSocket | null>(null)
   const streamRef = useRef<MediaStream | null>(null)
-  const audioContextRef = useRef<AudioContext | null>(null)
-  const processorRef = useRef<ScriptProcessorNode | null>(null)
-  const silenceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
-  const isSpeakingRef = useRef(false)
-  const speechChunkCountRef = useRef(0)
+  const recorderRef = useRef<MediaRecorder | null>(null)
+  const recordIntervalRef = useRef<ReturnType<typeof setInterval> | null>(null)
   const transcriptCounterRef = useRef(0)
   const audioQueueRef = useRef<string[]>([])
   const isPlayingRef = useRef(false)
@@ -52,18 +45,15 @@ export function useVoiceCall() {
   const assistantTranscriptIdRef = useRef("")
 
   const cleanup = useCallback(() => {
-    if (silenceTimerRef.current) {
-      clearTimeout(silenceTimerRef.current)
-      silenceTimerRef.current = null
+    if (recordIntervalRef.current) {
+      clearInterval(recordIntervalRef.current)
+      recordIntervalRef.current = null
     }
 
-    processorRef.current?.disconnect()
-    processorRef.current = null
-
-    if (audioContextRef.current?.state !== "closed") {
-      audioContextRef.current?.close()
+    if (recorderRef.current?.state === "recording") {
+      recorderRef.current.stop()
     }
-    audioContextRef.current = null
+    recorderRef.current = null
 
     streamRef.current?.getTracks().forEach((track) => track.stop())
     streamRef.current = null
@@ -74,7 +64,6 @@ export function useVoiceCall() {
     }
     wsRef.current = null
 
-    isSpeakingRef.current = false
     audioQueueRef.current = []
     isPlayingRef.current = false
     pendingAssistantTextRef.current = ""
@@ -129,6 +118,48 @@ export function useVoiceCall() {
     [playNextInQueue]
   )
 
+  const startRecordingChunk = useCallback((stream: MediaStream, ws: WebSocket) => {
+    if (ws.readyState !== WebSocket.OPEN) return
+
+    const recorder = new MediaRecorder(stream, {
+      mimeType: MediaRecorder.isTypeSupported("audio/webm;codecs=opus")
+        ? "audio/webm;codecs=opus"
+        : "audio/webm",
+    })
+    recorderRef.current = recorder
+
+    const chunks: Blob[] = []
+
+    recorder.ondataavailable = (event) => {
+      if (event.data.size > 0) {
+        chunks.push(event.data)
+      }
+    }
+
+    recorder.onstop = () => {
+      if (chunks.length === 0 || ws.readyState !== WebSocket.OPEN) return
+
+      const blob = new Blob(chunks, { type: recorder.mimeType })
+      const reader = new FileReader()
+      reader.onloadend = () => {
+        const base64 = (reader.result as string).split(",")[1]
+        if (base64 && ws.readyState === WebSocket.OPEN) {
+          ws.send(JSON.stringify({ type: "audio", data: base64, format: "webm" }))
+        }
+      }
+      reader.readAsDataURL(blob)
+    }
+
+    recorder.start()
+
+    // Stop after interval to create a chunk
+    setTimeout(() => {
+      if (recorder.state === "recording") {
+        recorder.stop()
+      }
+    }, RECORD_INTERVAL_MS)
+  }, [])
+
   const startCall = useCallback(async () => {
     try {
       setState({ status: "connecting", transcripts: [], error: null })
@@ -136,10 +167,9 @@ export function useVoiceCall() {
 
       const stream = await navigator.mediaDevices.getUserMedia({
         audio: {
-          sampleRate: SAMPLE_RATE,
-          channelCount: 1,
           echoCancellation: true,
           noiseSuppression: true,
+          autoGainControl: true,
         },
       })
       streamRef.current = stream
@@ -150,63 +180,11 @@ export function useVoiceCall() {
       ws.onopen = () => {
         ws.send(JSON.stringify({ type: "start" }))
 
-        const audioContext = new AudioContext({ sampleRate: SAMPLE_RATE })
-        audioContextRef.current = audioContext
-
-        const source = audioContext.createMediaStreamSource(stream)
-        const processor = audioContext.createScriptProcessor(BUFFER_SIZE, 1, 1)
-        processorRef.current = processor
-
-        processor.onaudioprocess = (event) => {
-          if (ws.readyState !== WebSocket.OPEN) return
-
-          const inputData = event.inputBuffer.getChannelData(0)
-
-          let sumSquares = 0
-          for (let i = 0; i < inputData.length; i++) {
-            sumSquares += inputData[i] * inputData[i]
-          }
-          const rms = Math.sqrt(sumSquares / inputData.length)
-
-          if (rms > SILENCE_THRESHOLD) {
-            isSpeakingRef.current = true
-            speechChunkCountRef.current += 1
-
-            if (silenceTimerRef.current) {
-              clearTimeout(silenceTimerRef.current)
-              silenceTimerRef.current = null
-            }
-          } else if (isSpeakingRef.current) {
-            if (!silenceTimerRef.current) {
-              silenceTimerRef.current = setTimeout(() => {
-                if (speechChunkCountRef.current >= MIN_SPEECH_CHUNKS) {
-                  if (ws.readyState === WebSocket.OPEN) {
-                    ws.send(JSON.stringify({ type: "end_of_speech" }))
-                  }
-                }
-                isSpeakingRef.current = false
-                speechChunkCountRef.current = 0
-                silenceTimerRef.current = null
-              }, SILENCE_DURATION_MS)
-            }
-          }
-
-          if (isSpeakingRef.current && speechChunkCountRef.current >= MIN_SPEECH_CHUNKS) {
-            const pcm16 = new Int16Array(inputData.length)
-            for (let i = 0; i < inputData.length; i++) {
-              const s = Math.max(-1, Math.min(1, inputData[i]))
-              pcm16[i] = s < 0 ? s * 0x8000 : s * 0x7fff
-            }
-
-            const base64 = btoa(
-              String.fromCharCode(...new Uint8Array(pcm16.buffer))
-            )
-            ws.send(JSON.stringify({ type: "audio", data: base64 }))
-          }
-        }
-
-        source.connect(processor)
-        processor.connect(audioContext.destination)
+        // Start recording in chunks
+        startRecordingChunk(stream, ws)
+        recordIntervalRef.current = setInterval(() => {
+          startRecordingChunk(stream, ws)
+        }, RECORD_INTERVAL_MS)
       }
 
       ws.onmessage = (event) => {
@@ -229,7 +207,6 @@ export function useVoiceCall() {
               { id, role: "user", text: message.text },
             ],
           }))
-          // Prepare for streaming assistant response
           pendingAssistantTextRef.current = ""
           transcriptCounterRef.current += 1
           assistantTranscriptIdRef.current = `assistant-${transcriptCounterRef.current}`
@@ -262,7 +239,6 @@ export function useVoiceCall() {
         }
 
         if (message.type === "transcript" && message.role === "assistant") {
-          // Final transcript — update with complete text
           const id = assistantTranscriptIdRef.current
           setState((prev) => ({
             ...prev,
@@ -305,7 +281,7 @@ export function useVoiceCall() {
       setState((prev) => ({ ...prev, status: "idle", error: message }))
       cleanup()
     }
-  }, [cleanup, enqueueAudio])
+  }, [cleanup, enqueueAudio, startRecordingChunk])
 
   const endCall = useCallback(() => {
     cleanup()

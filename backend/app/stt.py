@@ -1,17 +1,16 @@
 """Speech-to-Text using faster-whisper."""
 
 import io
-import wave
+import subprocess
+import tempfile
 from dataclasses import dataclass
+from pathlib import Path
 
 from faster_whisper import WhisperModel
 
 _model: WhisperModel | None = None
 
 WHISPER_MODEL_SIZE = "base"
-SAMPLE_RATE = 16000
-CHANNELS = 1
-SAMPLE_WIDTH = 2  # 16-bit PCM
 
 
 @dataclass(frozen=True)
@@ -32,27 +31,57 @@ def get_model() -> WhisperModel:
     return _model
 
 
-def transcribe(pcm_audio: bytes) -> TranscriptionResult:
-    """Transcribe raw PCM 16-bit mono audio at 16kHz."""
-    if not pcm_audio:
+def _convert_webm_to_wav(webm_bytes: bytes) -> bytes:
+    """Convert WebM/Opus audio to WAV using ffmpeg."""
+    with tempfile.NamedTemporaryFile(suffix=".webm", delete=False) as tmp_in:
+        tmp_in.write(webm_bytes)
+        tmp_in_path = tmp_in.name
+
+    tmp_out_path = tmp_in_path.replace(".webm", ".wav")
+
+    try:
+        result = subprocess.run(
+            [
+                "ffmpeg", "-y",
+                "-i", tmp_in_path,
+                "-ar", "16000",
+                "-ac", "1",
+                "-f", "wav",
+                tmp_out_path,
+            ],
+            capture_output=True,
+            timeout=10,
+        )
+
+        if result.returncode != 0:
+            return b""
+
+        return Path(tmp_out_path).read_bytes()
+    finally:
+        Path(tmp_in_path).unlink(missing_ok=True)
+        Path(tmp_out_path).unlink(missing_ok=True)
+
+
+def transcribe(audio_bytes: bytes, audio_format: str = "webm") -> TranscriptionResult:
+    """Transcribe audio bytes. Supports webm and wav formats."""
+    if not audio_bytes:
         return TranscriptionResult(text="", language="en", confidence=0.0)
 
-    # Wrap raw PCM in a WAV container for faster-whisper
-    wav_buffer = io.BytesIO()
-    with wave.open(wav_buffer, "wb") as wf:
-        wf.setnchannels(CHANNELS)
-        wf.setsampwidth(SAMPLE_WIDTH)
-        wf.setframerate(SAMPLE_RATE)
-        wf.writeframes(pcm_audio)
-
-    wav_buffer.seek(0)
+    if audio_format == "webm":
+        wav_bytes = _convert_webm_to_wav(audio_bytes)
+        if not wav_bytes:
+            return TranscriptionResult(text="", language="en", confidence=0.0)
+        audio_input = io.BytesIO(wav_bytes)
+    else:
+        audio_input = io.BytesIO(audio_bytes)
 
     model = get_model()
     segments, info = model.transcribe(
-        wav_buffer,
+        audio_input,
         beam_size=3,
         language="en",
         vad_filter=True,
+        vad_parameters={"min_silence_duration_ms": 500},
     )
 
     text = " ".join(segment.text.strip() for segment in segments)
